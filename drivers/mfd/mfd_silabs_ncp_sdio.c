@@ -44,6 +44,9 @@ LOG_MODULE_REGISTER(mfd_silabs_ncp_sdio, CONFIG_MFD_LOG_LEVEL);
 #define NCP_SDIO_BLOCK_SIZE     512
 #define NCP_SDIO_ALIGN          4
 #define NCP_SDIO_RETRY_DELAY    K_MSEC(10)
+/* Bounded wait for a status that lags behind the interrupt line */
+#define NCP_SDIO_STATUS_RETRIES  10
+#define NCP_SDIO_STATUS_RETRY_US 100
 #define NCP_SDIO_POLL_INTERVAL  K_MSEC(CONFIG_MFD_SILABS_NCP_SDIO_POLL_INTERVAL_MS)
 
 /* Function 1 registers */
@@ -85,6 +88,8 @@ struct ncp_sdio_data {
 	atomic_t card_int_pending;
 	/* The host controller has no card interrupt: poll the co-processor */
 	bool polling;
+	/* The card must be looked at again, without a card interrupt */
+	bool recheck;
 	uint8_t rx_buf[NCP_SDIO_MAX_XFER] __aligned(CONFIG_SDHC_BUFFER_ALIGNMENT);
 	uint8_t tx_buf[NCP_SDIO_MAX_XFER] __aligned(CONFIG_SDHC_BUFFER_ALIGNMENT);
 };
@@ -198,10 +203,18 @@ drop:
 	irq_unlock(key);
 }
 
-/* Service a card interrupt: acknowledge it and read the pending transfer.
- * Returns true when the interrupt has been fully serviced.
+/* Service the card: acknowledge a pending transfer and read it.
+ *
+ * The co-processor may raise the interrupt line slightly before the status
+ * registers reflect it, and the host controller only reports a new assertion
+ * of the line. A status read too early would thus leave the transfer unnoticed
+ * for ever: when an interrupt was raised, insist for a while.
+ *
+ * Returns 1 when a transfer was read and more may be pending, 0 when the card
+ * has nothing to say, -EAGAIN when the service must be retried later and -EIO
+ * when the card was given up.
  */
-static bool ncp_sdio_rx(const struct device *dev)
+static int ncp_sdio_rx(const struct device *dev, bool irq)
 {
 	struct ncp_sdio_data *data = dev->data;
 	uint8_t int_id = 0;
@@ -209,6 +222,7 @@ static bool ncp_sdio_rx(const struct device *dev)
 	uint32_t xfer_len;
 	bool no_free;
 	unsigned int key;
+	int retry;
 	int ret;
 
 	key = irq_lock();
@@ -216,51 +230,79 @@ static bool ncp_sdio_rx(const struct device *dev)
 	irq_unlock(key);
 	if (no_free) {
 		/* Wait for the core to release a frame */
-		return false;
+		return -EAGAIN;
 	}
 
-	ret = sdio_read_byte(&data->func1, NCP_SDIO_FN1_INT_ID, &int_id);
-	if (ret < 0) {
-		ncp_sdio_dead(dev, "INT_ID read", ret);
-		return false;
-	}
-	if (!(int_id & NCP_SDIO_INT_DATA_READY)) {
-		/* Nothing to read. XFER_COUNT keeps its previous value, so it must
-		 * only be trusted after the co-processor signalled new data.
-		 */
-		return true;
+	for (retry = 0;; retry++) {
+		ret = sdio_read_byte(&data->func1, NCP_SDIO_FN1_INT_ID, &int_id);
+		if (ret < 0) {
+			ncp_sdio_dead(dev, "INT_ID read", ret);
+			return -EIO;
+		}
+		if (int_id & NCP_SDIO_INT_DATA_READY) {
+			break;
+		}
+		if (!irq || retry >= NCP_SDIO_STATUS_RETRIES) {
+			/* Nothing to read. XFER_COUNT keeps its previous value, so
+			 * it must only be trusted after the co-processor signalled
+			 * new data.
+			 */
+			return 0;
+		}
+		k_busy_wait(NCP_SDIO_STATUS_RETRY_US);
 	}
 	ret = sdio_write_byte(&data->func1, NCP_SDIO_FN1_INT_ID, int_id);
 	if (ret < 0) {
 		ncp_sdio_dead(dev, "INT_ID write", ret);
-		return false;
+		return -EIO;
 	}
 
-	ret = sdio_read_addr(&data->func1, NCP_SDIO_FN1_XFER_COUNT, len_le, sizeof(len_le));
-	if (ret < 0) {
-		ncp_sdio_dead(dev, "XFER_COUNT read", ret);
-		return false;
-	}
-	xfer_len = sys_get_le32(len_le);
-	if (!xfer_len) {
-		/* Spurious interrupt, nothing to read */
-		return true;
+	for (retry = 0;; retry++) {
+		ret = sdio_read_addr(&data->func1, NCP_SDIO_FN1_XFER_COUNT, len_le, sizeof(len_le));
+		if (ret < 0) {
+			ncp_sdio_dead(dev, "XFER_COUNT read", ret);
+			return -EIO;
+		}
+		xfer_len = sys_get_le32(len_le);
+		if (xfer_len) {
+			break;
+		}
+		if (retry >= NCP_SDIO_STATUS_RETRIES) {
+			LOG_WRN("%s: data ready without transfer length", dev->name);
+			return 0;
+		}
+		k_busy_wait(NCP_SDIO_STATUS_RETRY_US);
 	}
 	if (xfer_len < sizeof(struct ncp_sdio_hdr_block) + SLI_CPC_HEADER_SIZE ||
 	    xfer_len > sizeof(data->rx_buf) || xfer_len % NCP_SDIO_BLOCK_SIZE) {
 		LOG_ERR("%s: invalid transfer length %u", dev->name, xfer_len);
-		return true;
+		return 0;
 	}
 
 	ret = sdio_read_blocks_fifo(&data->func1, 0, data->rx_buf, xfer_len / NCP_SDIO_BLOCK_SIZE);
 	if (ret < 0) {
 		ncp_sdio_dead(dev, "CMD53 read", ret);
-		return false;
+		return -EIO;
 	}
 
 	ncp_sdio_rx_parse(dev, xfer_len);
 
-	return true;
+	return 1;
+}
+
+/* Read every transfer the card has pending. Returns 0 or a negative error
+ * code from ncp_sdio_rx().
+ */
+static int ncp_sdio_rx_all(const struct device *dev, bool irq)
+{
+	int ret;
+
+	do {
+		ret = ncp_sdio_rx(dev, irq);
+		irq = false;
+	} while (ret > 0);
+
+	return ret;
 }
 
 /* Send one frame. Returns true when a frame was sent. */
@@ -319,21 +361,34 @@ static void ncp_sdio_work_handler(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct ncp_sdio_data *data = CONTAINER_OF(dwork, struct ncp_sdio_data, xport.work);
 	const struct device *dev = data->xport.dev;
+	bool irq;
+	int ret;
 
 	if (!data->xport.running) {
 		return;
 	}
 
 	/* Service the card first, the secondary may be waiting for room */
-	if (data->polling || atomic_get(&data->card_int_pending)) {
-		if (ncp_sdio_rx(dev)) {
+	irq = !data->polling && atomic_get(&data->card_int_pending);
+	if (irq || data->polling || data->recheck) {
+		data->recheck = false;
+		ret = ncp_sdio_rx_all(dev, irq);
+		if (!ret && irq) {
 			atomic_set(&data->card_int_pending, 0);
-			if (!data->polling) {
-				/* Re-arm: a still asserted line raises a new event */
-				ncp_sdio_enable_card_int(dev);
+			ncp_sdio_enable_card_int(dev);
+			/* The controller only reports a new assertion of the line:
+			 * a transfer announced since the last status read would stay
+			 * unnoticed until the next one. Look once more now that the
+			 * interrupt is armed.
+			 */
+			ret = ncp_sdio_rx_all(dev, false);
+		}
+		if (ret < 0) {
+			/* Come back to the card once the core released a frame */
+			data->recheck = true;
+			if (data->xport.running) {
+				mfd_silabs_ncp_reschedule(&data->xport, NCP_SDIO_RETRY_DELAY);
 			}
-		} else if (data->xport.running) {
-			mfd_silabs_ncp_reschedule(&data->xport, NCP_SDIO_RETRY_DELAY);
 		}
 	}
 
