@@ -23,6 +23,7 @@
 
 #define DT_DRV_COMPAT silabs_ncp
 
+#include <stdio.h>
 #include <string.h>
 
 #include <zephyr/drivers/gpio.h>
@@ -106,6 +107,7 @@ static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void 
 
 	ARG_UNUSED(sdhc);
 
+	printf("I\n");
 	if (reason == SDHC_INT_SDIO) {
 		atomic_set(&data->card_int_pending, 1);
 		mfd_silabs_ncp_wakeup(&data->xport);
@@ -130,6 +132,7 @@ static void ncp_sdio_dead(const struct device *dev, const char *what, int err)
 	unsigned int key;
 
 	LOG_ERR("%s: %s failed: %d, giving the co-processor up", dev->name, what, err);
+	printf("Dead!\n");
 	data->xport.running = false;
 	key = irq_lock();
 	sli_cpc_frame_list_extend(&data->xport.tx_done, &data->xport.tx_queue);
@@ -176,6 +179,7 @@ static void ncp_sdio_rx_parse(const struct device *dev, size_t xfer_len)
 	}
 	/* The padding to the block size is not worth logging */
 	LOG_HEXDUMP_DBG(data->rx_buf, offset + payload_len, "rx");
+	printf("D\n");
 
 	/* Bind the endpoint and allocate the payload chain */
 	status = sli_cpc_alloc_rx_payload(&data->xport.common.cpc_bus, frame);
@@ -243,6 +247,7 @@ static int ncp_sdio_rx(const struct device *dev, bool irq)
 			break;
 		}
 		if (!irq || retry >= NCP_SDIO_STATUS_RETRIES) {
+			printf(irq ? "N!\n" : "N\n");
 			/* Nothing to read. XFER_COUNT keeps its previous value, so
 			 * it must only be trusted after the co-processor signalled
 			 * new data.
@@ -269,6 +274,7 @@ static int ncp_sdio_rx(const struct device *dev, bool irq)
 		}
 		if (retry >= NCP_SDIO_STATUS_RETRIES) {
 			LOG_WRN("%s: data ready without transfer length", dev->name);
+			printf("Z!\n");
 			return 0;
 		}
 		k_busy_wait(NCP_SDIO_STATUS_RETRY_US);
@@ -276,6 +282,7 @@ static int ncp_sdio_rx(const struct device *dev, bool irq)
 	if (xfer_len < sizeof(struct ncp_sdio_hdr_block) + SLI_CPC_HEADER_SIZE ||
 	    xfer_len > sizeof(data->rx_buf) || xfer_len % NCP_SDIO_BLOCK_SIZE) {
 		LOG_ERR("%s: invalid transfer length %u", dev->name, xfer_len);
+		printf("L%u\n", xfer_len);
 		return 0;
 	}
 
@@ -348,6 +355,7 @@ static bool ncp_sdio_tx(const struct device *dev)
 		return false;
 	}
 
+	printf("T\n");
 	key = irq_lock();
 	sli_cpc_frame_list_push_back(&data->xport.tx_done, frame);
 	irq_unlock(key);
