@@ -43,6 +43,13 @@ LOG_MODULE_REGISTER(mfd_silabs_ncp_sdio, CONFIG_MFD_LOG_LEVEL);
 #define NCP_SDIO_BLOCK_SIZE     512
 #define NCP_SDIO_ALIGN          4
 #define NCP_SDIO_RETRY_DELAY    K_MSEC(10)
+/* The co-processor must not be interrogated right after it raised the
+ * interrupt line: a status read in that window loses the notification for
+ * good, and the card is never heard from again. The delay below is the one
+ * with which the stall was no longer reproduced; the actual constraint of the
+ * co-processor is not known.
+ */
+#define NCP_SDIO_IRQ_SETTLE_US  350
 #define NCP_SDIO_POLL_INTERVAL  K_MSEC(CONFIG_MFD_SILABS_NCP_SDIO_POLL_INTERVAL_MS)
 
 /* Function 1 registers */
@@ -83,6 +90,10 @@ struct ncp_sdio_data {
 	struct sdio_func func1;
 	/* The host controller has no card interrupt: poll the co-processor */
 	bool polling;
+	/* Time of the last card interrupt. The counter wraps every few seconds,
+	 * a wrap costs at worst one needless settling time.
+	 */
+	uint32_t irq_cycles;
 	uint8_t rx_buf[NCP_SDIO_MAX_XFER] __aligned(CONFIG_SDHC_BUFFER_ALIGNMENT);
 	uint8_t tx_buf[NCP_SDIO_MAX_XFER] __aligned(CONFIG_SDHC_BUFFER_ALIGNMENT);
 };
@@ -100,6 +111,7 @@ static void ncp_sdio_card_int(const struct device *sdhc, int reason, const void 
 	ARG_UNUSED(sdhc);
 
 	if (reason == SDHC_INT_SDIO) {
+		data->irq_cycles = k_cycle_get_32();
 		mfd_silabs_ncp_wakeup(&data->xport);
 	}
 }
@@ -193,6 +205,20 @@ drop:
 	key = irq_lock();
 	sli_cpc_frame_list_push_back(&data->xport.rx_free, frame);
 	irq_unlock(key);
+}
+
+/* Time left, in microseconds, before the co-processor may be interrogated
+ * after the interrupt it raised.
+ */
+static uint32_t ncp_sdio_settle_left(const struct device *dev)
+{
+	struct ncp_sdio_data *data = dev->data;
+	uint32_t elapsed_us = k_cyc_to_us_floor32(k_cycle_get_32() - data->irq_cycles);
+
+	if (elapsed_us >= NCP_SDIO_IRQ_SETTLE_US) {
+		return 0;
+	}
+	return NCP_SDIO_IRQ_SETTLE_US - elapsed_us;
 }
 
 /* Read one pending transfer from the card, if any. Returns the number of
@@ -319,11 +345,28 @@ static void ncp_sdio_work_handler(struct k_work *work)
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
 	struct ncp_sdio_data *data = CONTAINER_OF(dwork, struct ncp_sdio_data, xport.work);
 	const struct device *dev = data->xport.dev;
+	uint32_t left_us;
 	int nb_tx;
 	int nb_rx;
+	int ret;
 
 	if (!data->xport.running) {
 		return;
+	}
+
+	/* Sending does not touch the status registers: use the settling time to
+	 * send what is queued, no longer so that the reception is not starved,
+	 * and sleep the rest of it.
+	 */
+	do {
+		ret = ncp_sdio_tx(dev);
+		if (ret < 0) {
+			return;
+		}
+		left_us = ncp_sdio_settle_left(dev);
+	} while (ret > 0 && left_us > 0);
+	if (left_us > 0) {
+		k_sleep(K_USEC(left_us));
 	}
 
 	/* Alternate one transfer in each direction so that neither side starves
