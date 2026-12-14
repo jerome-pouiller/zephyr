@@ -70,6 +70,9 @@ properties:
       the bus itself.
       The reception of a frame is usually not able to wake a sleeping host,
       which makes this line the normal way to wake the host over UART.
+      While the line is asserted, the host holds its bus controller active,
+      which also keeps it out of the power states that would stop the
+      controller.
 
   reset-gpios:
     type: phandle-array

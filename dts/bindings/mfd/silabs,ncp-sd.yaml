@@ -64,6 +64,9 @@ properties:
       the bus itself.
       The SDIO card interrupt is usually able to wake the host; this line is
       for the host controllers that cannot wake on it.
+      While the line is asserted, the host holds its bus controller active,
+      which also keeps it out of the power states that would stop the
+      controller.
 
   reset-gpios:
     type: phandle-array

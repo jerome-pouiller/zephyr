@@ -72,6 +72,7 @@ struct ncp_sdio_hdr_block {
 struct ncp_sdio_config {
 	const struct device *sdhc;
 	struct mfd_silabs_ncp_wake_config wake;
+	struct gpio_dt_spec host_wake;
 	struct gpio_dt_spec reset;
 };
 
@@ -677,6 +678,10 @@ static int ncp_sdio_init(const struct device *dev)
 	if (ret < 0) {
 		return ret;
 	}
+	ret = mfd_silabs_ncp_host_wake_init(&data->xport, &cfg->host_wake, cfg->sdhc);
+	if (ret < 0) {
+		return ret;
+	}
 
 	ret = ncp_sdio_card_init(dev);
 	if (ret < 0) {
@@ -691,6 +696,7 @@ static int ncp_sdio_init(const struct device *dev)
 	static const struct ncp_sdio_config ncp_sdio_config_##inst = {                             \
 		.sdhc = DEVICE_DT_GET(DT_INST_PARENT(inst)),                                       \
 		.wake = MFD_SILABS_NCP_WAKE_CONFIG_INST(inst),                                     \
+		.host_wake = GPIO_DT_SPEC_INST_GET_OR(inst, host_wake_gpios, {0}),                 \
 		.reset = GPIO_DT_SPEC_INST_GET_OR(inst, reset_gpios, {0}),                         \
 	};                                                                                         \
 	DEVICE_DT_INST_DEFINE(inst, ncp_sdio_init, NULL, &ncp_sdio_data_##inst,                   \

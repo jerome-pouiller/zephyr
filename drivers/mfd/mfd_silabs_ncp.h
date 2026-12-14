@@ -17,6 +17,8 @@
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/mfd/silabs_ncp.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/device_runtime.h>
+#include <zephyr/pm/policy.h>
 #include <zephyr/sys/util.h>
 
 #include "sl_cpc.h"
@@ -85,6 +87,13 @@ struct mfd_silabs_ncp_transport {
 	enum mfd_silabs_ncp_wake_state wake_state;
 	/* Ends the wake delay, then the hold time after the last transmission */
 	struct k_work_delayable wake_work;
+	/* Wake line of the host, driven by the co-processor (host-wake-gpios) */
+	const struct gpio_dt_spec *host_wake;
+	/* Bus controller, held active while the host wake line is asserted */
+	const struct device *bus;
+	struct gpio_callback host_wake_cb;
+	struct k_work host_wake_work;
+	bool host_wake_held;
 };
 
 /*
@@ -237,6 +246,84 @@ static inline void mfd_silabs_ncp_wake_stop(struct mfd_silabs_ncp_transport *xpo
 	k_work_cancel_delayable_sync(&xport->wake_work, &(struct k_work_sync){});
 	gpio_pin_set_dt(&xport->wake->gpio, 1);
 	xport->wake_state = MFD_SILABS_NCP_WAKE_AWAKE;
+}
+
+/*
+ * The host wake line changed. The co-processor asserts it before it transmits
+ * and releases it afterwards: hold the bus controller active in between, which
+ * keeps the host in a power state where it receives, and run the transport
+ * for the buses where the host pulls the frames.
+ */
+static inline void mfd_silabs_ncp_host_wake_work_handler(struct k_work *work)
+{
+	struct mfd_silabs_ncp_transport *xport =
+		CONTAINER_OF(work, struct mfd_silabs_ncp_transport, host_wake_work);
+	bool asserted = gpio_pin_get_dt(xport->host_wake) > 0;
+
+	if (asserted == xport->host_wake_held) {
+		return;
+	}
+	xport->host_wake_held = asserted;
+	if (asserted) {
+		LOG_DBG("%s: the co-processor wakes the host", xport->dev->name);
+		pm_device_runtime_get(xport->bus);
+		pm_policy_device_power_lock_get(xport->bus);
+		mfd_silabs_ncp_wakeup(xport);
+	} else {
+		LOG_DBG("%s: the co-processor releases the host", xport->dev->name);
+		pm_policy_device_power_lock_put(xport->bus);
+		pm_device_runtime_put(xport->bus);
+	}
+}
+
+static inline void mfd_silabs_ncp_host_wake_isr(const struct device *port,
+						struct gpio_callback *cb, gpio_port_pins_t pins)
+{
+	struct mfd_silabs_ncp_transport *xport =
+		CONTAINER_OF(cb, struct mfd_silabs_ncp_transport, host_wake_cb);
+
+	ARG_UNUSED(port);
+	ARG_UNUSED(pins);
+
+	mfd_silabs_ncp_wq_submit(xport->dev, &xport->host_wake_work);
+}
+
+/*
+ * Watch the host wake line for the whole life of the device: the line is a
+ * hardware signal, the co-processor may assert it while the bus restarts.
+ * Called by the transports after mfd_silabs_ncp_common_init().
+ */
+static inline int mfd_silabs_ncp_host_wake_init(struct mfd_silabs_ncp_transport *xport,
+						const struct gpio_dt_spec *gpio,
+						const struct device *bus)
+{
+	int ret;
+
+	xport->host_wake = gpio;
+	xport->bus = bus;
+	xport->host_wake_held = false;
+	k_work_init(&xport->host_wake_work, mfd_silabs_ncp_host_wake_work_handler);
+	if (!gpio->port) {
+		return 0;
+	}
+
+	ret = gpio_pin_configure_dt(gpio, GPIO_INPUT);
+	if (ret < 0) {
+		return ret;
+	}
+	gpio_init_callback(&xport->host_wake_cb, mfd_silabs_ncp_host_wake_isr, BIT(gpio->pin));
+	ret = gpio_add_callback_dt(gpio, &xport->host_wake_cb);
+	if (ret < 0) {
+		return ret;
+	}
+	ret = gpio_pin_interrupt_configure_dt(gpio, GPIO_INT_EDGE_BOTH);
+	if (ret < 0) {
+		return ret;
+	}
+	/* The line may be asserted already */
+	mfd_silabs_ncp_wq_submit(xport->dev, &xport->host_wake_work);
+
+	return 0;
 }
 
 /*

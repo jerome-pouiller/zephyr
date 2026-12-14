@@ -69,6 +69,7 @@ struct ncp_spi_config {
 	struct spi_dt_spec spi;
 	struct gpio_dt_spec irq;
 	struct mfd_silabs_ncp_wake_config wake;
+	struct gpio_dt_spec host_wake;
 	struct gpio_dt_spec reset;
 };
 
@@ -707,6 +708,10 @@ static int ncp_spi_init(const struct device *dev)
 	if (ret < 0) {
 		return ret;
 	}
+	ret = mfd_silabs_ncp_host_wake_init(&data->xport, &cfg->host_wake, cfg->spi.bus);
+	if (ret < 0) {
+		return ret;
+	}
 
 	ret = gpio_pin_configure_dt(&cfg->irq, GPIO_INPUT);
 	if (ret < 0) {
@@ -728,6 +733,7 @@ static int ncp_spi_init(const struct device *dev)
 					    SPI_TRANSFER_MSB),                                 \
 		.irq = GPIO_DT_SPEC_INST_GET(inst, irq_gpios),                                     \
 		.wake = MFD_SILABS_NCP_WAKE_CONFIG_INST(inst),                                     \
+		.host_wake = GPIO_DT_SPEC_INST_GET_OR(inst, host_wake_gpios, {0}),                 \
 		.reset = GPIO_DT_SPEC_INST_GET_OR(inst, reset_gpios, {0}),                         \
 	};                                                                                         \
 	DEVICE_DT_INST_DEFINE(inst, ncp_spi_init, NULL, &ncp_spi_data_##inst,                     \
