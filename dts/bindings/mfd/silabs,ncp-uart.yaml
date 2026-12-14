@@ -43,6 +43,15 @@ properties:
       the co-processor before a transaction and releases it once it has
       nothing more to send, which lets the co-processor sleep again.
 
+  host-wake-gpios:
+    type: phandle-array
+    description: |
+      Optional wake line driven by the co-processor to wake the host before
+      a transaction, for hosts whose sleep cannot be left on the activity of
+      the bus itself.
+      The reception of a frame is usually not able to wake a sleeping host,
+      which makes this line the normal way to wake the host over UART.
+
   reset-gpios:
     type: phandle-array
     description: |

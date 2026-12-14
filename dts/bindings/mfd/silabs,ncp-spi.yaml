@@ -42,6 +42,15 @@ properties:
       the co-processor before a transaction and releases it once it has
       nothing more to send, which lets the co-processor sleep again.
 
+  host-wake-gpios:
+    type: phandle-array
+    description: |
+      Optional wake line driven by the co-processor to wake the host before
+      a transaction, for hosts whose sleep cannot be left on the activity of
+      the bus itself.
+      The interrupt line (irq-gpios) is usually able to wake the host; this
+      line is for the hosts that cannot wake on it.
+
   reset-gpios:
     type: phandle-array
     description: |
